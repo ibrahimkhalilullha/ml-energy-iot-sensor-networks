@@ -1,0 +1,11 @@
+{
+ "topology": {
+  "gateway": 35,
+  "edges": 401,
+  "mean_hops": 3.2222222222222223,
+  "max_hops": 6
+ },
+ "trace": {
+  "mote": 2
+ }
+}

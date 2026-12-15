@@ -1,0 +1,7 @@
+numpy>=2.0
+pandas>=2.2
+scikit-learn>=1.5
+scipy>=1.13
+numba>=0.60
+networkx>=3.2
+matplotlib>=3.8

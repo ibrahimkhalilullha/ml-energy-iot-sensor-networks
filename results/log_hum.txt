@@ -1,0 +1,13 @@
+[hum] motes=46  rows train/val/test = 10020/4320/17280
+  tune MLP-CL H=8 clip=None: val TR=0.0163  (29s)
+  tune MLP-CL H=8 clip=3.0: val TR=0.0159  (67s)
+  tune MLP-CL H=16 clip=None: val TR=0.0152  (105s)
+  tune MLP-CL H=16 clip=3.0: val TR=0.0155  (155s)
+  tune MLP-CL H=32 clip=None: val TR=0.0150  (198s)
+  tune MLP-CL H=32 clip=3.0: val TR=0.0146  (249s)
+[hum] chosen: MLP hidden=32, MLP clip=3.0, ridge clip=None
+[hum] eps=0.25: Last-Value=0.1206  NLMS=0.1082  DBP=0.1129  Ridge-OL=0.1287  MLP-OL=0.1215  Ridge-CL=0.1127  MLP-CL=0.1058  Ridge-CL-lag=0.1129  MLP-CL-lag=0.1089  MLP-CL-int8=0.1057   (566s)
+[hum] eps=0.5: Last-Value=0.0610  NLMS=0.0546  DBP=0.0569  Ridge-OL=0.0794  MLP-OL=0.0699  Ridge-CL=0.0554  MLP-CL=0.0520  Ridge-CL-lag=0.0581  MLP-CL-lag=0.0591  MLP-CL-int8=0.0522   (849s)
+[hum] eps=1.0: Last-Value=0.0325  NLMS=0.0303  DBP=0.0316  Ridge-OL=0.0580  MLP-OL=0.0413  Ridge-CL=0.0303  MLP-CL=0.0279  Ridge-CL-lag=0.0591  MLP-CL-lag=0.0478  MLP-CL-int8=0.0279   (1151s)
+[hum] eps=2.0: Last-Value=0.0194  NLMS=0.0188  DBP=0.0199  Ridge-OL=0.0492  MLP-OL=0.0273  Ridge-CL=0.0188  MLP-CL=0.0180  Ridge-CL-lag=0.0513  MLP-CL-lag=0.0336  MLP-CL-int8=0.0180   (1467s)
+done in 1467s

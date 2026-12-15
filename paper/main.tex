@@ -1,0 +1,378 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Machine Learning-Based Energy Optimization in IoT Sensor Networks Using Closed-Loop Trained Dual Prediction}
+
+% ---- Replace with the names of the group members -------------------------------
+\author{
+\IEEEauthorblockN{Author One}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{University Name}\\
+City, Country \\
+email@university.edu}
+\and
+\IEEEauthorblockN{Author Two}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{University Name}\\
+City, Country \\
+email@university.edu}
+\and
+\IEEEauthorblockN{Author Three}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{University Name}\\
+City, Country \\
+email@university.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Radio communication dominates the energy budget of battery-powered Internet of Things (IoT) sensor nodes. In a dual prediction scheme (DPS), the node and the sink run the same predictor, and the node transmits a reading only when the shared prediction misses it by more than an error bound $\varepsilon$. Learned predictors are usually trained on true sensor histories, but once deployed they see histories made largely of their own predictions. We propose closed-loop training, in which the predictor is trained over a few rounds on the reconstructed histories that the DPS itself produces, together with three transmission-aware features that both ends of the link can compute. We evaluate ridge regression and a 32-unit multilayer perceptron (MLP) on the public Intel Berkeley Research Lab trace (46 motes, 12 test days, about $6.6\times10^5$ readings per variable). We compare them with send-on-delta, a normalized least-mean-squares (NLMS) filter and derivative-based prediction (DBP), and estimate energy with a CC2420/MSP430 model and multi-hop routing over the measured link qualities. The closed-loop MLP needs the fewest transmissions in all nine settings. It sends 7.3--10.4\% fewer packets than the best baseline for temperature and 2.0--7.3\% fewer for humidity, and it sends 10--47\% fewer packets than the same model trained in open loop. The reconstruction error never exceeds $\varepsilon$, and int8 weight quantization leaves the results unchanged. If the cost of computing the MLP on the node is counted, it still gives the lowest energy at the most loaded node in eight of nine settings. Its advantage in total network energy, however, depends on how cheaply the node can run it.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Internet of Things, wireless sensor networks, energy efficiency, dual prediction, data reduction, machine learning, exposure bias, TinyML
+\end{IEEEkeywords}
+
+% =====================================================================================
+\section{Introduction}
+Wireless sensor networks (WSNs) are the sensing layer of many IoT systems, from building monitoring to precision agriculture~\cite{akyildiz2002survey}. Their nodes usually run on batteries, and replacing those batteries in a deployed network is expensive. On a typical node the radio draws more current than the microcontroller, and every packet also costs energy at each relay on its way to the sink. Reducing the number of transmissions is therefore one of the most effective ways to extend network lifetime~\cite{anastasi2009energy,rault2014energy}.
+
+Prediction-based data reduction uses the strong temporal correlation of physical quantities such as temperature and humidity~\cite{dias2016survey}. In a dual prediction scheme (DPS), the node and the sink run identical predictors on identical histories. The node compares each new reading with the prediction and transmits only when the absolute error exceeds a bound~$\varepsilon$. Otherwise both sides store the prediction as the value of that sample. The sink therefore knows every sample to within $\varepsilon$ while receiving only a fraction of the packets~\cite{santini2006adaptive,raza2015dbp}.
+
+Machine learning (ML) can supply better predictors than the constant or linear models of classic schemes~\cite{alsheikh2014ml,shu2019lstm,morales2021deep}. A problem is usually overlooked, however. ML predictors are typically trained to forecast the next true reading from a window of \emph{true} past readings. Inside a DPS, most entries of the history window are \emph{predictions}, because the sink never sees suppressed readings. The model is thus applied to inputs drawn from a different distribution from the one it was trained on. Sequence-prediction research calls this \emph{exposure bias}~\cite{bengio2015scheduled,ross2011dagger}. A model with excellent one-step accuracy can drift after a few predicted steps and cause more transmissions than a trivial predictor.
+
+\textbf{Problem statement.} Given a stream of readings from each node and an application error bound $\varepsilon$, design a predictor that both the node and the sink can run, that minimizes the number of transmissions while guaranteeing a reconstruction error of at most $\varepsilon$, and that is cheap enough for a microcontroller-class device.
+
+\textbf{Research objectives.} (i) Measure how much open-loop training hurts learned predictors inside a DPS on real data. (ii) Design a training procedure and input features that remove this mismatch. (iii) Compare the result fairly with established DPS predictors, with all hyperparameters tuned on held-out data. (iv) Quantify the energy consequences, including multi-hop relaying and the cost of running the model on the node.
+
+\textbf{Contributions.}
+\begin{itemize}
+\item A \emph{closed-loop training} procedure for DPS predictors. It iteratively aggregates the (history, target) pairs that the DPS visits when it runs the current model, in the spirit of DAgger~\cite{ross2011dagger}.
+\item Three \emph{transmission-aware features} that both ends of the link can compute exactly. They let a learned model use the information carried by the last transmissions without sending extra bytes.
+\item A reproducible evaluation on the Intel Berkeley Research Lab trace~\cite{intellab2004} against send-on-delta, NLMS~\cite{santini2006adaptive} and DBP~\cite{raza2015dbp}. It covers nine error bounds, three seeds, per-mote significance tests, int8 quantization and an energy model based on the CC2420 radio~\cite{cc2420}, the MSP430 microcontroller~\cite{msp430f1611} and ETX routing~\cite{decouto2003etx} over the measured links.
+\end{itemize}
+
+The rest of the paper is organized as follows. Section~\ref{sec:related} reviews related work, Section~\ref{sec:method} presents the method, Section~\ref{sec:setup} describes the experimental setup, Section~\ref{sec:results} reports and discusses the results, and Section~\ref{sec:conclusion} concludes.
+
+% =====================================================================================
+\section{Literature Review}\label{sec:related}
+\textbf{Energy conservation in WSNs.} Anastasi \emph{et al.}~\cite{anastasi2009energy} group energy-saving techniques into duty cycling, data-driven approaches and mobility. Rault \emph{et al.}~\cite{rault2014energy} survey radio optimization, data reduction, sleep scheduling and energy-efficient routing. Both identify communication as the dominant cost, a view established by early analyses of microsensor radios~\cite{heinzelman2000energy}. Data-driven reduction complements duty cycling because it reduces the traffic that the medium access control (MAC) and routing layers have to carry.
+
+\textbf{Model-driven acquisition and dual prediction.} Deshpande \emph{et al.}~\cite{deshpande2004model} answered queries at the sink from probabilistic models and acquired data only when the model was uncertain. Jain \emph{et al.}~\cite{jain2004kalman} kept Kalman filters at both ends of the link, which is an early form of the DPS. Santini and R\"omer~\cite{santini2006adaptive} replaced global models with a least-mean-squares (LMS) adaptive filter that needs no prior knowledge. They reported large communication reductions on a public office-environment temperature data set. Le Borgne \emph{et al.}~\cite{leborgne2007adaptive} selected among autoregressive models of different orders on line. Raza \emph{et al.}~\cite{raza2015dbp} proposed derivative-based prediction (DBP), which sends a reading together with a slope estimated on recent data. They showed that this very simple model often beats more complex ones, and that system-level lifetime gains are much smaller than the suppression rates once the network stack is considered. Dias \emph{et al.}~\cite{dias2016survey} survey prediction-based reduction and stress that the choice of predictor must reflect device constraints.
+
+\textbf{Machine learning for DPS.} Alsheikh \emph{et al.}~\cite{alsheikh2014ml} review ML in WSNs and identify data aggregation and prediction as natural applications. Shu \emph{et al.}~\cite{shu2019lstm} combined an LMS-based DPS with a long short-term memory (LSTM) predictor. Morales \emph{et al.}~\cite{morales2021deep} compared several deep architectures inside a DPS. These works train their networks on true histories. The mismatch between training on ground-truth inputs and deploying on the model's own outputs is well known in sequence prediction. Scheduled sampling~\cite{bengio2015scheduled} gradually feeds a recurrent network its own outputs during training, and DAgger~\cite{ross2011dagger} aggregates the states visited by the learned policy and retrains on them. To the best of our knowledge, such closed-loop training has not been applied to the dual prediction problem, where the feedback also depends on the error bound $\varepsilon$.
+
+% =====================================================================================
+\section{Proposed Methodology}\label{sec:method}
+
+\subsection{System Model and Dual Prediction}
+A node samples a scalar $x_t$ every $\Delta = 1$\,min. Let $\hat{x}_t$ denote the value that the sink stores for sample $t$. Both ends keep the same history $\mathbf{h}_t = [\hat{x}_{t-1}, \dots, \hat{x}_{t-P}]$ with $P=8$ and evaluate the same predictor $f$, which outputs the increment over the last stored value:
+\begin{equation}
+\tilde{x}_t = \hat{x}_{t-1} + f(\mathbf{z}_t), \label{eq:pred}
+\end{equation}
+where $\mathbf{z}_t$ is the feature vector of Section~\ref{sec:features}. The node, which also knows $x_t$, applies the rule
+\begin{equation}
+\hat{x}_t =
+\begin{cases}
+x_t, & \text{if } |x_t - \tilde{x}_t| > \varepsilon \quad \text{(transmit)},\\
+\tilde{x}_t, & \text{otherwise} \quad \text{(suppress)}.
+\end{cases}\label{eq:dps}
+\end{equation}
+In both cases the sink obtains the same $\hat{x}_t$: it either receives $x_t$ or computes $\tilde{x}_t$ itself. Hence
+\begin{equation}
+|x_t - \hat{x}_t| \le \varepsilon \quad \forall t, \label{eq:bound}
+\end{equation}
+regardless of the predictor. The predictor affects only the \emph{transmission rate}
+\begin{equation}
+\mathrm{TR} = \frac{\#\{t : \text{transmit}\}}{\#\{t : x_t \text{ observed}\}}. \label{eq:tr}
+\end{equation}
+When a reading is missing for longer than the interpolation limit (Section~\ref{sec:data}), both ends discard their state, and the next $P$ readings are transmitted to rebuild the history. This bootstrap is applied identically to every method and is counted in TR.
+
+\subsection{Transmission-Aware Features}\label{sec:features}
+The feature vector $\mathbf{z}_t\in\mathbb{R}^{12}$ contains only quantities that both ends know exactly:
+\begin{itemize}
+\item $P-1=7$ relative lags $\hat{x}_{t-k}-\hat{x}_{t-1}$, $k=2,\dots,P$, which make the model independent of the absolute level of each node;
+\item the time of day encoded as $\sin(2\pi\tau/1440)$ and $\cos(2\pi\tau/1440)$, where $\tau$ is the minute of the day;
+\item the age $\log(1+t-t_1)$ of the last transmission, where $t_1<t$ is the time of the last transmission;
+\item the slope $s = (x_{t_1}-x_{t_2})/(t_1-t_2)$ between the last two transmitted readings ($t_2<t_1$);
+\item the drift $\hat{x}_{t-1} - x_{t_1}$ of the reconstruction since the last transmitted reading.
+\end{itemize}
+The last three features summarize the transmission history. The slope is the quantity that DBP sends explicitly~\cite{raza2015dbp}. Here it is obtained without extra payload, from readings that the sink has already received. Under open-loop training every past reading is ``transmitted'', so these features carry no information. They become informative only with closed-loop training.
+
+\subsection{Predictors}
+\emph{Ridge-AR} is a linear model $f(\mathbf{z}) = \mathbf{w}^\top\mathbf{z}' + b$ on standardized features $\mathbf{z}'$, fitted with an $\ell_2$ penalty of $\alpha=1$.
+\emph{MLP} is a network with one hidden layer of $H$ ReLU units,
+\begin{equation}
+f(\mathbf{z}) = \mathbf{w}_2^\top \max(\mathbf{0}, \mathbf{W}_1^\top \mathbf{z}' + \mathbf{b}_1) + b_2, \label{eq:mlp}
+\end{equation}
+trained with Adam~\cite{kingma2015adam} on the mean squared error with early stopping, using scikit-learn~\cite{pedregosa2011sklearn}. The width $H$ and an optional clipping of the training targets to $\pm3\varepsilon$ are selected on the validation period. Clipping limits the influence of abrupt changes, which are transmitted anyway. With $H=32$ (selected for both variables) the MLP has 449 parameters and needs 416 multiply-accumulate operations (MACs) per prediction. With int8 weights and 32-bit biases it occupies about 0.55\,kB of memory.
+
+\subsection{Closed-Loop Training}
+Open-loop (OL) training fits $f$ on windows of true readings. Closed-loop (CL) training instead fits $f$ on the distribution of histories that the DPS induces, using Algorithm~\ref{alg:cl}. It starts from the Last-Value predictor ($f\equiv0$) and runs the DPS on the training period with the current predictor. For every predicted step it records the feature vector together with the ideal target $y_t = x_t - \hat{x}_{t-1}$. It then refits $f$ on the union of all data recorded so far. Aggregating over rounds, rather than keeping only the last round, prevents oscillation between models~\cite{ross2011dagger}. One model is trained for each $\varepsilon$ because the visited histories depend on $\varepsilon$. We use $K=4$ rounds and a random subsample of $1.5\times10^5$ rows per fit.
+
+\begin{algorithm}[t]
+\caption{Closed-loop training of a DPS predictor}\label{alg:cl}
+\begin{algorithmic}[1]
+\Require training streams $\{x^{(n)}_t\}$, bound $\varepsilon$, rounds $K$
+\State $f_0 \gets 0$ \Comment{Last-Value}; \ $\mathcal{D}\gets\emptyset$
+\For{$k = 1,\dots,K$}
+  \For{each stream $n$}
+    \State run the DPS (\ref{eq:pred})--(\ref{eq:dps}) with $f_{k-1}$
+    \State add $(\mathbf{z}_t, x_t - \hat{x}_{t-1})$ of every predicted step to $\mathcal{D}$
+  \EndFor
+  \State $f_k \gets \arg\min_f \sum_{(\mathbf{z},y)\in\mathcal{D}} \big(f(\mathbf{z}) - \mathrm{clip}(y)\big)^2 + \Omega(f)$
+\EndFor
+\State \Return $f_K$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Baselines}
+\emph{Last-Value} (send-on-delta) predicts $\tilde{x}_t=\hat{x}_{t-1}$.
+\emph{NLMS} follows the LMS approach of~\cite{santini2006adaptive} in its normalized form~\cite{haykin2002adaptive}. It predicts from the mean-removed last $N$ stored values, $\tilde{x}_t = m + \mathbf{w}^\top(\mathbf{h}-m)$, with $\mathbf{w}$ initialized to $[1,0,\dots,0]$. Because suppressed steps have zero error, both ends can apply the update only after a transmission:
+\begin{equation}
+\mathbf{w} \gets \mathbf{w} + \mu\,\frac{e_t\,(\mathbf{h}-m)}{\delta + \|\mathbf{h}-m\|^2},\quad \delta=\varepsilon^2. \label{eq:nlms}
+\end{equation}
+\emph{DBP}~\cite{raza2015dbp} sends, with each reading, the slope $(\bar{x}_{\text{new}}-\bar{x}_{\text{old}})/(m-l)$. Here $\bar{x}_{\text{new}}$ and $\bar{x}_{\text{old}}$ are the means of the newest and oldest $l$ of the last $m$ true readings, and the sink extrapolates linearly from the last reading. Its payload is 2 bytes larger.
+For every $\varepsilon$, $N\in\{4,8\}$, $\mu\in\{0.01,\dots,0.6\}$, $m\in\{6,10,20,30\}$ and $l\in\{1,\lfloor m/4\rfloor\}$ are tuned on the validation period, so the baselines receive the same tuning effort as the proposed models. We also report Ridge-OL and MLP-OL, the same models trained in open loop on lag and time features.
+
+\subsection{Energy Model}\label{sec:energy}
+We model a TelosB-class node~\cite{polastre2005telos} with a CC2420 radio~\cite{cc2420} (250\,kbit/s, 17.4\,mA in transmit mode at 0\,dBm, 18.8\,mA in receive mode, 3\,V). Transmitting or receiving one byte therefore costs
+\begin{equation}
+E_{\mathrm{tx}}^{\mathrm{B}} = \frac{8\,V I_{\mathrm{tx}}}{R} = 1.67\,\mu\mathrm{J},\qquad E_{\mathrm{rx}}^{\mathrm{B}} = \frac{8\,V I_{\mathrm{rx}}}{R} = 1.80\,\mu\mathrm{J}. \label{eq:ebyte}
+\end{equation}
+A data frame has $L=23$ bytes: 6\,B physical-layer header, 9\,B MAC header, 2\,B checksum and a 6\,B payload (node id, sequence number, reading); for DBP, $L=25$. Every frame is acknowledged with an 11\,B ACK. Packets follow the minimum-ETX path to a gateway~\cite{decouto2003etx}. A link $i$--$j$ is usable if both delivery probabilities measured in the Intel Lab connectivity trace~\cite{intellab2004} are at least 0.1, and its cost is $\mathrm{ETX}_{ij}=1/(p_{ij}p_{ji})$. For every hop $(i,j)$ of the path from source $n$, the sender and the receiver spend
+\begin{align}
+E_i &\mathrel{+}= \mathrm{ETX}_{ij}\,(L\,E_{\mathrm{tx}}^{\mathrm{B}} + 11\,E_{\mathrm{rx}}^{\mathrm{B}}), \nonumber\\
+E_j &\mathrel{+}= \mathrm{ETX}_{ij}\,(L\,E_{\mathrm{rx}}^{\mathrm{B}} + 11\,E_{\mathrm{tx}}^{\mathrm{B}}). \label{eq:hop}
+\end{align}
+The cost of running the predictor on the node is $E_{\mathrm{cpu}} = M\,c\,E_{\mathrm{cyc}}$ per sample, where $M$ is the number of MACs, $c$ the number of cycles per MAC and $E_{\mathrm{cyc}} = 0.726$\,nJ, derived from the MSP430F1611 active current of 330\,$\mu$A at 1\,MHz and 2.2\,V~\cite{msp430f1611}. The value of $c$ depends on the implementation. We assume $c=20$ for int8 arithmetic with the hardware multiplier and report $c\in\{0,10,20,50\}$ as a sensitivity analysis. With $c=20$, one MLP prediction costs 6.0\,$\mu$J, while a single-hop data packet costs about 118\,$\mu$J in total. The gateway is mains-powered. Sensing and idle-listening energy are the same for all methods and are excluded, so the reported values are the energy that the methods can change.
+
+% =====================================================================================
+\section{Experimental Setup}\label{sec:setup}
+
+\subsection{Dataset}\label{sec:data}
+We use the Intel Berkeley Research Lab (IBRL) data~\cite{intellab2004}. Between 28 February and 5 April 2004, 54 Mica2Dot motes in an office laboratory reported temperature, humidity, light and battery voltage about every 31\,s. The original file contains 2{,}313{,}682 readings. The data set is widely used in data-reduction research for WSNs. We study temperature and humidity, the variables for which DPS is most often used. Preprocessing was as follows.
+(i) We kept 28 Feb 01:00 -- 21 Mar 00:00, because many batteries were depleted afterwards and the trace degrades. This window holds 1{,}793{,}768 readings.
+(ii) We removed out-of-range values (temperature outside $5$--$50\,^\circ$C, relative humidity outside $0$--$100\%$), which are mostly produced by motes with failing batteries.
+(iii) We averaged the readings on a 1-min grid and removed isolated spikes with a Hampel filter (11-sample window, 5 scaled median absolute deviations)~\cite{pearson2002hampel}.
+(iv) We linearly interpolated gaps of at most 10\,min. Longer gaps are left missing and trigger the bootstrap of Section~\ref{sec:method}.
+(v) We kept the 46 motes with at least 60\% valid 1-min samples in both the training and the test period.
+Table~\ref{tab:data} summarizes the chronological split. The validation period is used only for hyperparameter and model selection, and all reported numbers are from the unseen test period.
+
+\begin{table}[t]
+\caption{Chronological split of the preprocessed IBRL data (46 motes, 1-min grid)}\label{tab:data}
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+ & Train & Validation & Test \\
+\midrule
+Dates (2004) & Feb 28--Mar 5 & Mar 6--8 & Mar 9--20 \\
+Grid samples per mote & 10{,}020 & 4{,}320 & 17{,}280 \\
+Valid temp.\ samples & 459{,}649 & 198{,}718 & 657{,}429 \\
+Valid hum.\ samples & 459{,}664 & 198{,}718 & 664{,}816 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Network Topology}
+Fig.~\ref{fig:topo} shows the mote positions and the routing tree built from the measured link qualities. With the 0.1 threshold, 401 links are usable. The gateway is mote 35, chosen as the node with the smallest total ETX to all kept motes. Paths have 3.2 hops on average and at most 6, so motes close to the gateway relay a large share of the traffic.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_topology.pdf}
+\caption{IBRL mote positions, usable links (gray) and the minimum-ETX routing tree towards the gateway (mote~35).}
+\label{fig:topo}
+\end{figure}
+
+\subsection{Protocol and Metrics}
+We use error bounds $\varepsilon\in\{0.05,0.1,0.2,0.3,0.5\}\,^\circ$C for temperature and $\{0.25,0.5,1,2\}\,\%$RH for humidity. These values range from fine to coarse monitoring requirements. The models are trained and tuned on the 46 motes jointly, because a single shared model is easier to distribute than per-node models. Learned models are trained with seeds 0, 1 and 2, and we report the mean and standard deviation. The metrics are TR~(\ref{eq:tr}), the reconstruction root mean squared error (RMSE) and maximum absolute error over all valid samples, and the daily energy of Section~\ref{sec:energy}. Per-mote differences between methods are tested with the two-sided Wilcoxon signed-rank test~\cite{wilcoxon1945}. The implementation uses Python with NumPy, Numba and scikit-learn. The code and data-processing scripts accompany this paper, so every number reported here can be regenerated.
+
+% =====================================================================================
+\section{Results and Discussion}\label{sec:results}
+
+\subsection{Transmission Rate}
+Table~\ref{tab:main} and Fig.~\ref{fig:tr} report the test-period TR. The closed-loop MLP (MLP-CL) needs the fewest transmissions in all nine settings. Compared with Last-Value it sends 20--29\% fewer packets for temperature and 7--15\% fewer for humidity. Compared with the \emph{best} tuned baseline at each $\varepsilon$ (NLMS or DBP), it sends 7.3--10.4\% fewer for temperature and 2.0--7.3\% fewer for humidity. The standard deviations over seeds are at most 0.12 percentage points, much smaller than these gaps. The linear Ridge-CL stays within 5.4\% of the best baseline but does not beat it, so the extra gain comes from the nonlinearity of the MLP combined with closed-loop training.
+
+The gain is smaller for humidity. Its TR falls less steeply with $\varepsilon$ than that of temperature (Fig.~\ref{fig:tr}), which suggests that a larger share of its transmissions are caused by abrupt changes that no predictor can anticipate from past values. The simple baselines already capture the smooth part of the signal well.
+
+\begin{table*}[t]
+\caption{Test transmission rate TR (\%) for temperature (T, $\varepsilon$ in $^\circ$C) and humidity (H, $\varepsilon$ in \%RH); learned models: mean $\pm$ std over three seeds. Lower is better; best in bold.}\label{tab:main}
+\centering
+\begin{tabular}{llccccccc}
+\toprule
+ & $\varepsilon$ & Last-Value & NLMS~\cite{santini2006adaptive} & DBP~\cite{raza2015dbp} & Ridge-OL & MLP-OL & Ridge-CL (ours) & MLP-CL (ours) \\
+\midrule
+T & 0.05 & 23.59 & 18.92 & 19.22 & 20.53$\pm$0.13 & 21.32$\pm$0.09 & 19.19$\pm$0.06 & \textbf{17.54$\pm$0.12} \\
+T & 0.1 & 13.72 & 10.84 & 10.89 & 14.45$\pm$0.38 & 14.33$\pm$0.41 & 10.99$\pm$0.07 & \textbf{9.79$\pm$0.02} \\
+T & 0.2 & 7.48 & 5.99 & 5.98 & 12.15$\pm$0.54 & 9.76$\pm$0.98 & 6.20$\pm$0.01 & \textbf{5.36$\pm$0.03} \\
+T & 0.3 & 5.17 & 4.32 & 4.26 & 12.29$\pm$0.65 & 7.20$\pm$1.77 & 4.49$\pm$0.02 & \textbf{3.83$\pm$0.03} \\
+T & 0.5 & 3.33 & 2.99 & 2.92 & 13.70$\pm$0.77 & 4.73$\pm$0.74 & 2.99$\pm$0.01 & \textbf{2.65$\pm$0.10} \\
+\midrule
+H & 0.25 & 12.06 & 10.82 & 11.29 & 13.11$\pm$0.28 & 11.78$\pm$0.33 & 11.30$\pm$0.03 & \textbf{10.60$\pm$0.08} \\
+H & 0.5 & 6.10 & 5.46 & 5.69 & 8.18$\pm$0.29 & 6.61$\pm$0.36 & 5.53$\pm$0.01 & \textbf{5.19$\pm$0.00} \\
+H & 1.0 & 3.25 & 3.03 & 3.16 & 6.04$\pm$0.37 & 3.93$\pm$0.21 & 3.02$\pm$0.01 & \textbf{2.81$\pm$0.02} \\
+H & 2.0 & 1.94 & 1.88 & 1.99 & 5.30$\pm$0.52 & 2.57$\pm$0.16 & 1.88$\pm$0.00 & \textbf{1.81$\pm$0.03} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_tr_vs_eps.pdf}
+\caption{Transmission rate versus error bound (log scale). Error bars show the standard deviation over three training seeds. Closed-loop models (solid lines) are compared with classic DPS baselines (dashed) and open-loop ML models (dotted).}
+\label{fig:tr}
+\end{figure*}
+
+\subsection{Open-Loop Versus Closed-Loop Training}
+Open-loop training is harmful inside a DPS. MLP-OL is worse than Last-Value for temperature at $\varepsilon \ge 0.1\,^\circ$C, and Ridge-OL is the worst method in eight of the nine settings. Its TR even \emph{increases} with $\varepsilon$ for temperature (12.2\% at 0.2\,$^\circ$C and 13.7\% at 0.5\,$^\circ$C), because larger bounds allow longer runs of predicted values that the model extrapolates badly. This happens even though the open-loop models are the most accurate one-step forecasters on true histories. On the test period, Ridge-OL reaches a one-step RMSE of 0.049\,$^\circ$C, against 0.051\,$^\circ$C for MLP-OL and 0.058\,$^\circ$C for Last-Value. One-step accuracy is therefore a poor proxy for DPS performance. Closed-loop training reduces the TR of the MLP by 10--47\% relative to MLP-OL.
+
+Fig.~\ref{fig:cl} shows the validation TR over the closed-loop rounds. The first model is fitted only on histories produced by Last-Value, which are piecewise constant, and it performs worse than Last-Value itself. After the data of round 2 are added, both models fall below Last-Value, and they settle by round 4. This behavior matches the motivation of data aggregation~\cite{ross2011dagger}. A model is reliable only on the history distribution it induces itself, and covering that distribution takes more than one round.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_cl_iterations.pdf}
+\caption{Validation TR over the closed-loop training rounds (mean $\pm$ std over three seeds; round 0 is the Last-Value predictor that generates the first training set).}
+\label{fig:cl}
+\end{figure*}
+
+\subsection{Ablation and Quantization}
+Table~\ref{tab:abl} isolates the two ingredients of the method. Closed-loop training with lag features only (``-CL-lag'') already improves on open-loop training for most settings. Adding the transmission-aware features reduces the TR of the MLP by a further 2--51\% relative to MLP-CL-lag. For large bounds, the lag-only linear model becomes unstable: at $\varepsilon=1\,\%$RH it transmits 5.92\% of samples, against 3.02\% for Ridge-CL. Without the anchor provided by the last transmitted reading, its extrapolation drifts. Quantizing the MLP-CL weights to int8 (symmetric, per tensor) changes TR by at most 0.02 percentage points, so the model suits microcontroller inference.
+
+\begin{table}[t]
+\caption{Ablation: test TR (\%) for representative bounds (mean of three seeds)}\label{tab:abl}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+ & \multicolumn{3}{c}{Temperature ($^\circ$C)} & \multicolumn{2}{c}{Humidity (\%RH)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Model & 0.1 & 0.2 & 0.5 & 0.5 & 1.0 \\
+\midrule
+Ridge-OL & 14.45 & 12.15 & 13.70 & 8.18 & 6.04 \\
+Ridge-CL-lag & 11.24 & 5.86 & 5.41 & 5.84 & 5.92 \\
+Ridge-CL & 10.99 & 6.20 & 2.99 & 5.53 & 3.02 \\
+MLP-OL & 14.33 & 9.76 & 4.73 & 6.61 & 3.93 \\
+MLP-CL-lag & 10.70 & 6.65 & 3.76 & 5.90 & 5.72 \\
+MLP-CL & 9.79 & 5.36 & 2.65 & 5.19 & 2.81 \\
+MLP-CL-int8 & 9.81 & 5.36 & 2.66 & 5.20 & 2.80 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Per-Mote Consistency and Reconstruction Quality}
+Fig.~\ref{fig:permote} shows, for each mote, the relative change in TR of MLP-CL with respect to the best baseline at each bound. For temperature, MLP-CL improves 93--100\% of the 46 motes, with a median reduction of 7.6--10.6\%. For humidity it improves 67--89\% of motes, with a median reduction of 2.1--5.3\%. All differences are significant under the Wilcoxon signed-rank test ($p<0.003$ in every setting). The best baseline is chosen on the test data itself, which favors the baselines, so this comparison is conservative. Fig.~\ref{fig:trace} shows a typical day. Last-Value needs 87 transmissions to follow the afternoon warming of mote~1, while MLP-CL follows the trend with 39.
+
+As guaranteed by~(\ref{eq:bound}), the maximum reconstruction error of every method comes close to $\varepsilon$ but never exceeds it (Table~\ref{tab:rmse}). Within this bound, MLP-CL also has a lower RMSE than Last-Value and NLMS in every setting, and an RMSE close to that of DBP. Fewer transmissions do not come at the cost of reconstruction quality.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_per_mote.pdf}
+\caption{Per-mote relative change in TR of MLP-CL (mean over seeds) with respect to the best baseline (named below each $\varepsilon$). Values below zero indicate fewer transmissions than the baseline.}
+\label{fig:permote}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_trace.pdf}
+\caption{Sink reconstruction of mote~1 on 13 March 2004 with $\varepsilon=0.2\,^\circ$C. Dots mark transmitted readings.}
+\label{fig:trace}
+\end{figure}
+
+\begin{table}[t]
+\caption{Reconstruction RMSE on the test period and maximum absolute error over all methods}\label{tab:rmse}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{llcccccc}
+\toprule
+ & $\varepsilon$ & LV & NLMS & DBP & Ridge-CL & MLP-CL & max $|e|$ \\
+\midrule
+T & 0.05 & 0.024 & 0.023 & 0.022 & 0.023 & 0.022 & 0.050 \\
+T & 0.1 & 0.050 & 0.047 & 0.045 & 0.046 & 0.046 & 0.100 \\
+T & 0.2 & 0.101 & 0.096 & 0.091 & 0.095 & 0.092 & 0.200 \\
+T & 0.3 & 0.154 & 0.146 & 0.137 & 0.147 & 0.139 & 0.300 \\
+T & 0.5 & 0.257 & 0.246 & 0.226 & 0.240 & 0.221 & 0.500 \\
+\midrule
+H & 0.25 & 0.118 & 0.116 & 0.113 & 0.115 & 0.116 & 0.250 \\
+H & 0.5 & 0.240 & 0.235 & 0.226 & 0.234 & 0.232 & 0.500 \\
+H & 1.0 & 0.485 & 0.476 & 0.451 & 0.477 & 0.461 & 1.000 \\
+H & 2.0 & 0.965 & 0.954 & 0.901 & 0.964 & 0.901 & 2.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Energy Analysis}
+Table~\ref{tab:energy} reports, for $c=20$ cycles per MAC, the total network energy and the energy of the bottleneck node, i.e., the node that spends the most. The bottleneck node determines when the first node dies. Fig.~\ref{fig:energy} shows the bottleneck energy for all settings. Compared with periodic reporting, every DPS variant cuts the network energy attributable to data reporting by 77--98\%, and MLP-CL by 82--98\%. Among the DPS variants, MLP-CL gives the lowest bottleneck energy in eight of nine settings. The bottleneck nodes are relays near the gateway, where most of the energy goes to forwarding other nodes' packets, so a lower TR everywhere pays off there. For temperature with $\varepsilon\le0.2\,^\circ$C, MLP-CL also gives the lowest total energy. For humidity and for loose temperature bounds, however, the 6\,$\mu$J spent on every prediction outweighs the few packets saved at leaf nodes, and the cheap Ridge-CL or NLMS gives the lowest total.
+
+Table~\ref{tab:sens} shows how this conclusion depends on the assumed compute cost. With free computation, MLP-CL is the most energy-efficient method in every setting. At 50 cycles per MAC, which corresponds to a naive implementation, it no longer gives the lowest total energy in any setting, but it still gives the lowest bottleneck energy in five of nine. Two practical rules follow. When the node can run the MLP cheaply, for example with an optimized int8 kernel or a microcontroller with a hardware MAC unit, MLP-CL is the best choice. On weaker hardware, Ridge-CL obtains most of the closed-loop benefit at about 3\% of the computation.
+
+\begin{table*}[t]
+\caption{Daily energy attributable to data reporting, total over all battery-powered motes / bottleneck mote (J/day), at $c=20$ cycles per MAC. Lowest values among DPS methods in bold.}\label{tab:energy}
+\centering
+\begin{tabular}{llcccccc}
+\toprule
+ & $\varepsilon$ & Periodic & Last-Value & NLMS & DBP & Ridge-CL & MLP-CL \\
+\midrule
+T & 0.1 & 55.98/6.139 & 7.54/0.919 & 5.96/0.719 & 6.36/0.761 & 5.99/0.702 & \textbf{5.68}/\textbf{0.648} \\
+T & 0.2 & 55.98/6.139 & 4.16/0.493 & 3.37/0.389 & 3.59/0.408 & 3.49/0.386 & \textbf{3.33}/\textbf{0.348} \\
+T & 0.5 & 55.98/6.139 & 1.91/0.220 & 1.75/0.195 & 1.82/0.202 & \textbf{1.75}/0.193 & 1.88/\textbf{0.178} \\
+H & 0.5 & 56.39/6.162 & 3.47/0.391 & \textbf{3.13}/0.341 & 3.48/0.388 & 3.17/0.344 & 3.30/\textbf{0.334} \\
+H & 1.0 & 56.39/6.162 & 1.90/0.213 & 1.80/0.197 & 2.00/0.222 & \textbf{1.79}/0.195 & 2.00/\textbf{0.189} \\
+H & 2.0 & 56.39/6.162 & 1.18/0.128 & 1.16/\textbf{0.123} & 1.29/0.140 & \textbf{1.15}/0.124 & 1.44/0.125 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_energy.pdf}
+\caption{Energy of the bottleneck mote (J/day, mean over seeds, $c=20$ cycles per MAC).}
+\label{fig:energy}
+\end{figure*}
+
+\begin{table}[t]
+\caption{Sensitivity to the compute cost: number of the nine settings in which MLP-CL has the lowest energy among the DPS methods}\label{tab:sens}
+\centering
+\begin{tabular}{ccc}
+\toprule
+Cycles per MAC $c$ & Total energy & Bottleneck energy \\
+\midrule
+0 & 9/9 & 9/9 \\
+10 & 5/9 & 9/9 \\
+20 & 3/9 & 8/9 \\
+50 & 0/9 & 5/9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Limitations}
+The energy results come from a model, not from measurements on hardware. The model leaves out MAC-layer overhead, idle listening and collisions, which reduce the lifetime gains of any data-reduction scheme in practice~\cite{raza2015dbp}. The model is trained offline on one week of data and is not updated after deployment. Seasonal drift or a different deployment may require retraining, which closed-loop training makes straightforward. The selected width $H=32$ is the largest value in the search grid, so larger models might reduce TR further at a higher compute cost. Finally, we study one indoor dataset and two variables. Other deployments and multivariate prediction remain to be evaluated.
+
+% =====================================================================================
+\section{Conclusion}\label{sec:conclusion}
+This paper showed that learned predictors for dual prediction schemes must be trained in closed loop, on the reconstructed histories that the scheme produces. Open-loop training made ridge and MLP predictors worse than the trivial send-on-delta rule on the Intel Berkeley Research Lab data, although they were the best one-step forecasters. With closed-loop training and three transmission-aware features, a 449-parameter MLP needed the fewest transmissions at every error bound tested. It sent up to 10.4\% fewer packets than tuned NLMS and DBP baselines and up to 29\% fewer than send-on-delta, without violating the error bound and without loss from int8 quantization. The energy analysis showed that these savings help most at the relay nodes that limit network lifetime. It also showed that the cost of computing on the node must be counted, which makes the cheap closed-loop ridge model a strong alternative on weak hardware. Future work includes measurements on real motes, on-line adaptation of the shared model, and joint prediction of several variables and neighboring nodes.
+
+\section*{Data and Code Availability}
+The IBRL data are publicly available~\cite{intellab2004}. The complete code, which regenerates every table and figure from the raw data with fixed random seeds, is provided with this paper.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
