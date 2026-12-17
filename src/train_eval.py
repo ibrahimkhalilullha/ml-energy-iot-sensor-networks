@@ -156,7 +156,7 @@ def tune(va_df, fn, grid):
 
 
 # --------------------------------------------------------------------------- main
-def main(quick=False, only=None):
+def main(quick=False, only=None, one_eps=None, tune_cache=None):
     t0 = time.time()
     per_mote, tuning, cost, onestep, cl_log = [], [], [], [], []
     variables = ["temp"] if quick else ([only] if only else ["temp", "hum"])
@@ -167,45 +167,58 @@ def main(quick=False, only=None):
         print(f"[{var}] motes={df.shape[1]}  rows train/val/test = "
               f"{len(tr_df)}/{len(va_df)}/{len(te_df)}", flush=True)
         Xol, yol = windows(tr_df)
-        eps_grid = EPS[var][2:3] if quick else EPS[var]
+        eps_grid = EPS[var][2:3] if quick else ([one_eps] if one_eps is not None else EPS[var])
         eps_mid = EPS[var][2]
 
-        # ---- validation tuning of MLP width / target clipping (closed loop, mid eps, seed 0)
-        grid = list(itertools.product(HIDDEN_GRID, CLIP_GRID))
-        if quick:
-            grid = [(16, None), (16, 3.0)]
-        best = None
-        for h, k in grid:
-            clip = None if k is None else k * eps_mid
-            pk = train_closed_loop(tr_df, eps_mid, lambda X, y: fit_mlp(X, y, clip=clip, hidden=h), 0)
-            v = tr(sim_model(va_df, eps_mid, pk))
-            tuning.append(dict(var=var, method="MLP-CL", config=f"H={h},clip={k}", eps=eps_mid, val_tr=v))
-            print(f"  tune MLP-CL H={h} clip={k}: val TR={v:.4f}  ({time.time() - t0:.0f}s)", flush=True)
-            if best is None or v < best[0]:
-                best = (v, h, k)
-        _, H, K = best
-        best = None
-        for k in CLIP_GRID:
-            clip = None if k is None else k * eps_mid
-            pk = train_closed_loop(tr_df, eps_mid, lambda X, y: fit_ridge(X, y, clip=clip), 0)
-            v = tr(sim_model(va_df, eps_mid, pk))
-            tuning.append(dict(var=var, method="Ridge-CL", config=f"clip={k}", eps=eps_mid, val_tr=v))
-            if best is None or v < best[0]:
-                best = (v, k)
-        _, KR = best
+        cache = None
+        if tune_cache:
+            import json as _json, os as _os
+            cpath = f"{tune_cache}/tune_{var}.json"
+            if _os.path.exists(cpath):
+                cache = _json.load(open(cpath))
+        if cache is None:
+            # ---- validation tuning of MLP width / target clipping (closed loop, mid eps, seed 0)
+            grid = list(itertools.product(HIDDEN_GRID, CLIP_GRID))
+            if quick:
+                grid = [(16, None), (16, 3.0)]
+            best = None
+            for h, k in grid:
+                clip = None if k is None else k * eps_mid
+                pk = train_closed_loop(tr_df, eps_mid, lambda X, y: fit_mlp(X, y, clip=clip, hidden=h), 0)
+                v = tr(sim_model(va_df, eps_mid, pk))
+                tuning.append(dict(var=var, method="MLP-CL", config=f"H={h},clip={k}", eps=eps_mid, val_tr=v))
+                print(f"  tune MLP-CL H={h} clip={k}: val TR={v:.4f}  ({time.time() - t0:.0f}s)", flush=True)
+                if best is None or v < best[0]:
+                    best = (v, h, k)
+            _, H, K = best
+            best = None
+            for k in CLIP_GRID:
+                clip = None if k is None else k * eps_mid
+                pk = train_closed_loop(tr_df, eps_mid, lambda X, y: fit_ridge(X, y, clip=clip), 0)
+                v = tr(sim_model(va_df, eps_mid, pk))
+                tuning.append(dict(var=var, method="Ridge-CL", config=f"clip={k}", eps=eps_mid, val_tr=v))
+                if best is None or v < best[0]:
+                    best = (v, k)
+            _, KR = best
+            if tune_cache:
+                _json.dump(dict(H=H, K=K, KR=KR, rows=[r for r in tuning if r['var'] == var]), open(cpath, 'w'))
+        else:
+            H, K, KR = cache['H'], cache['K'], cache['KR']
+            tuning += cache['rows']
         print(f"[{var}] chosen: MLP hidden={H}, MLP clip={K}, ridge clip={KR}", flush=True)
 
         # ---- one-step forecasting accuracy (open loop) of OL models, for reference
-        Xte, yte = windows(te_df)
-        for name, pk in [("Last-Value", last_value()),
-                         ("Ridge-OL", fit_ridge(*sample(Xol, yol, N_TRAIN, 0), cols=LAG_COLS)),
-                         ("MLP-OL", fit_mlp(*sample(Xol, yol, N_TRAIN, 0), cols=LAG_COLS, hidden=H))]:
-            z = (Xte - pk.mu) / pk.sd
-            h1 = z @ pk.W1 + pk.b1
-            d = h1[:, 0] if pk.kind == 0 else np.maximum(h1, 0) @ pk.W2 + pk.b2[0]
-            e = yte - d
-            onestep.append(dict(var=var, method=name, rmse=float(np.sqrt(np.mean(e ** 2))),
-                                mae=float(np.mean(np.abs(e))), n=len(e)))
+        if one_eps is None or one_eps == EPS[var][0]:
+            Xte, yte = windows(te_df)
+            for name, pk in [("Last-Value", last_value()),
+                             ("Ridge-OL", fit_ridge(*sample(Xol, yol, N_TRAIN, 0), cols=LAG_COLS)),
+                             ("MLP-OL", fit_mlp(*sample(Xol, yol, N_TRAIN, 0), cols=LAG_COLS, hidden=H))]:
+                z = (Xte - pk.mu) / pk.sd
+                h1 = z @ pk.W1 + pk.b1
+                d = h1[:, 0] if pk.kind == 0 else np.maximum(h1, 0) @ pk.W2 + pk.b2[0]
+                e = yte - d
+                onestep.append(dict(var=var, method=name, rmse=float(np.sqrt(np.mean(e ** 2))),
+                                    mae=float(np.mean(np.abs(e))), n=len(e)))
 
         for eps in eps_grid:
             results = {("Last-Value", 0): sim_model(te_df, eps, last_value())}
@@ -255,7 +268,7 @@ def main(quick=False, only=None):
             print(f"[{var}] eps={eps}: " + "  ".join(f"{k}={v:.4f}" for k, v in summ.items())
                   + f"   ({time.time() - t0:.0f}s)", flush=True)
 
-    sfx = "_quick" if quick else (f"_{only}" if only else "")
+    sfx = "_quick" if quick else (f"_{only}" if only else "") + (f"_{one_eps}" if one_eps is not None else "")
     pd.DataFrame(per_mote).to_csv(RES / f"per_mote{sfx}.csv", index=False)
     pd.DataFrame(tuning).to_csv(RES / f"tuning{sfx}.csv", index=False)
     pd.DataFrame(cost).to_csv(RES / f"model_cost{sfx}.csv", index=False)
@@ -268,5 +281,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="temperature, one eps, one seed")
     ap.add_argument("--var", choices=["temp", "hum"], help="run a single variable (for parallel runs)")
+    ap.add_argument("--eps", type=float, help="run a single error bound (resumable runs)")
+    ap.add_argument("--tune-cache", help="folder to cache the validation tuning per variable")
     a = ap.parse_args()
-    main(a.quick, a.var)
+    main(a.quick, a.var, a.eps, a.tune_cache)
